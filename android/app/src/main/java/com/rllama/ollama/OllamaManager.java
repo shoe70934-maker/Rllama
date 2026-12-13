@@ -261,7 +261,7 @@ public final class OllamaManager {
             serveProcess = process;
         }
 
-        appendLog("[app] Ollama process started; pid=" + process.pid());
+        appendLog("[app] Ollama process started");
 
         Thread outputThread = new Thread(
                 () -> pumpServerOutput(generation, process),
