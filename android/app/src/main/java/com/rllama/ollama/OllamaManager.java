@@ -1,3 +1,4 @@
+
 package com.rllama.ollama;
 
 import android.content.Context;
@@ -18,29 +19,15 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 
-/**
- * Runs the stock {@code ollama} binary: {@code ollama serve} as the background
- * server, and any other command line for the console.
- *
- * <p>There is no reimplementation of Ollama here. The processes started by this
- * class are the same Go binary the desktop build runs, so commands, HTTP routes
- * and model handling are Ollama's own.
- *
- * <p>Threading rules, which matter on Android:
- * <ul>
- *   <li>listeners are always notified on the main thread;</li>
- *   <li>nothing here may be called on the main thread when it touches the
- *       filesystem or opens a socket, so {@link #start()} only schedules work
- *       and returns.</li>
- * </ul>
- */
 public final class OllamaManager {
-    /** Ollama's default address; the app does not change it. */
     public static final String HOST = "127.0.0.1";
     public static final int PORT = 11434;
 
     private static final int MAX_LOG_LINES = 2000;
+    private static final long STARTUP_TIMEOUT_MS = 120_000;
+    private static final long READY_POLL_MS = 500;
 
     public enum State {
         STOPPED,
@@ -49,14 +36,11 @@ public final class OllamaManager {
         FAILED
     }
 
-    /** Receives state and log updates on the main thread. */
     public interface Listener {
         void onStateChanged(State state, String detail);
-
         void onLogLine(String line);
     }
 
-    /** Streams process output to a caller and exposes cancellation. */
     public interface OutputSink {
         void onLine(String line);
 
@@ -72,16 +56,23 @@ public final class OllamaManager {
 
     private final Context app;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final List<Listener> listeners = new CopyOnWriteArrayList<>();
+
+    private final List<Listener> listeners =
+            new CopyOnWriteArrayList<>();
+
     private final ArrayDeque<String> logBuffer = new ArrayDeque<>();
 
     private Process serveProcess;
+
     private volatile State state = State.STOPPED;
     private volatile String detail = "not running";
+
     private boolean startScheduled;
+    private boolean stopInProgress;
+    private long lifecycleGeneration;
 
     private OllamaManager(Context context) {
-        this.app = context.getApplicationContext();
+        app = context.getApplicationContext();
     }
 
     public static synchronized OllamaManager get(Context context) {
@@ -113,214 +104,446 @@ public final class OllamaManager {
         listeners.remove(listener);
     }
 
-    public synchronized List<String> logs() {
-        return new ArrayList<>(logBuffer);
+    public List<String> logs() {
+        synchronized (logBuffer) {
+            return new ArrayList<>(logBuffer);
+        }
     }
 
-    // ------------------------------------------------------------------
-    // Server
-    // ------------------------------------------------------------------
+    // ---------------------------------------------------------------
+    // Server lifecycle
+    // ---------------------------------------------------------------
 
-    /**
-     * Starts {@code ollama serve} unless something already listens on the port.
-     *
-     * <p>Safe to call from the main thread: the payload probe, the socket check
-     * and the process start all happen on a worker thread.
-     */
     public synchronized void start() {
-        if (startScheduled || state == State.STARTING || state == State.RUNNING) {
+        if (stopInProgress
+                || startScheduled
+                || state == State.STARTING
+                || state == State.RUNNING) {
             return;
         }
-        startScheduled = true;
-        setState(State.STARTING, "starting ollama serve");
 
-        Thread thread = new Thread(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    startBlocking();
-                } catch (Throwable t) {
-                    setState(State.FAILED, "could not start ollama: " + describeThrowable(t));
-                } finally {
-                    synchronized (OllamaManager.this) {
+        final long generation = ++lifecycleGeneration;
+
+        startScheduled = true;
+        setState(State.STARTING, "starting Ollama serve");
+
+        Thread thread = new Thread(() -> {
+            try {
+                startBlocking(generation);
+            } catch (Throwable t) {
+                setStateForGeneration(
+                        generation,
+                        State.FAILED,
+                        "could not start Ollama: " + describeThrowable(t));
+            } finally {
+                synchronized (OllamaManager.this) {
+                    if (lifecycleGeneration == generation) {
                         startScheduled = false;
                     }
                 }
             }
         }, "ollama-start");
+
         thread.setDaemon(true);
         thread.start();
     }
 
-    private void startBlocking() {
-        if (isServerUp(PORT)) {
-            setState(State.RUNNING, "an Ollama server is already listening on " + address());
-            return;
+    private boolean isCurrentGeneration(long generation) {
+        synchronized (this) {
+            return lifecycleGeneration == generation;
         }
-        if (!NativePayload.hasOllama(app)) {
-            setState(State.FAILED, "native payload missing; run scripts/build_android.sh");
+    }
+
+    private void setStateForGeneration(
+            long generation,
+            State newState,
+            String newDetail) {
+
+        synchronized (this) {
+            if (lifecycleGeneration != generation) {
+                return;
+            }
+
+            setState(newState, newDetail);
+        }
+    }
+
+    private void startBlocking(long generation) {
+        if (!isCurrentGeneration(generation)) {
             return;
         }
 
-        File binary;
+        if (isServerUp(PORT)) {
+            setStateForGeneration(
+                    generation,
+                    State.RUNNING,
+                    "an Ollama server is already listening on " + address());
+            return;
+        }
+
+        if (!isCurrentGeneration(generation)) {
+            return;
+        }
+
+        if (!NativePayload.hasOllama(app)) {
+            setStateForGeneration(
+                    generation,
+                    State.FAILED,
+                    "native payload missing; run scripts/build_android.sh");
+            return;
+        }
+
+        final File binary;
+
         try {
             binary = NativePayload.ollamaBinary(app);
-            NativePayload.ensureExecutable(binary);
-            NativePayload.ensureExecutable(NativePayload.llamaServerBinary(app));
-        } catch (Throwable t) {
-            setState(State.FAILED, "payload not usable: " + describeThrowable(t));
-            return;
-        }
 
-        Process process;
-        try {
-            process = newProcess(new String[]{binary.getAbsolutePath(), "serve"});
+            if (!NativePayload.ensureExecutable(binary)) {
+                throw new IOException(
+                        "Ollama binary is not executable: "
+                                + binary.getAbsolutePath());
+            }
+
+            File llama = NativePayload.llamaServerBinary(app);
+
+            if (!NativePayload.ensureExecutable(llama)) {
+                throw new IOException(
+                        "llama-server binary is not executable: "
+                                + llama.getAbsolutePath());
+            }
+
         } catch (Throwable t) {
-            setState(State.FAILED, "could not start ollama serve: " + describeThrowable(t));
+            setStateForGeneration(
+                    generation,
+                    State.FAILED,
+                    "payload not usable: " + describeThrowable(t));
+
             appendLog("[app] " + NativePayload.describe(app));
             return;
         }
 
+        if (!isCurrentGeneration(generation)) {
+            return;
+        }
+
+        final Process process;
+
+        try {
+            Map<String, String> env = NativePayload.environment(app);
+
+            appendLog("[app] executable: " + binary.getAbsolutePath());
+            appendLog("[app] LD_LIBRARY_PATH: "
+                    + env.get("LD_LIBRARY_PATH"));
+            appendLog("[app] HOME: " + env.get("HOME"));
+
+            process = newProcess(
+                    new String[]{
+                            binary.getAbsolutePath(),
+                            "serve"
+                    },
+                    "OLLAMA_HOST",
+                    HOST + ":" + PORT);
+
+        } catch (Throwable t) {
+            setStateForGeneration(
+                    generation,
+                    State.FAILED,
+                    "could not launch Ollama: " + describeThrowable(t));
+            return;
+        }
+
         synchronized (this) {
+            if (lifecycleGeneration != generation) {
+                terminateProcess(process);
+                return;
+            }
+
             serveProcess = process;
         }
-        appendLog("[app] started " + binary.getAbsolutePath() + " serve");
 
-        Thread pump = new Thread(new Runnable() {
-            @Override
-            public void run() {
-                pumpServerOutput();
-            }
-        }, "ollama-serve-log");
-        pump.setDaemon(true);
-        pump.start();
+        appendLog("[app] Ollama process started; pid=" + process.pid());
 
-        awaitReady(process);
+        Thread outputThread = new Thread(
+                () -> pumpServerOutput(generation, process),
+                "ollama-output");
+
+        outputThread.setDaemon(true);
+        outputThread.start();
+
+        Thread monitorThread = new Thread(
+                () -> monitorServerProcess(generation, process),
+                "ollama-monitor");
+
+        monitorThread.setDaemon(true);
+        monitorThread.start();
+
+        awaitReady(generation, process);
     }
 
-    public synchronized void stop() {
-        Process process = serveProcess;
-        serveProcess = null;
-        if (process != null) {
-            process.destroy();
-            try {
-                process.waitFor();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+    private void pumpServerOutput(long generation, Process process) {
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(
+                        process.getInputStream(),
+                        StandardCharsets.UTF_8))) {
+
+            String line;
+
+            while ((line = reader.readLine()) != null) {
+                appendLog("[ollama] " + line);
+            }
+
+        } catch (IOException e) {
+            if (isCurrentGeneration(generation)) {
+                appendLog(
+                        "[app] output reader: " + describeThrowable(e));
             }
         }
-        setState(State.STOPPED, "not running");
     }
 
-    private void awaitReady(Process process) {
-        long deadline = System.currentTimeMillis() + 120_000;
-        while (System.currentTimeMillis() < deadline) {
-            Process current;
-            synchronized (this) {
-                current = serveProcess;
-            }
-            if (current != process) {
-                return; // Stopped or replaced.
-            }
-            if (!process.isAlive()) {
-                setState(State.FAILED, "ollama serve exited with code " + process.exitValue());
-                return;
-            }
-            if (isServerUp(PORT)) {
-                setState(State.RUNNING, "listening on " + address());
-                return;
-            }
-            try {
-                Thread.sleep(300);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
-            }
+    private void monitorServerProcess(
+            long generation,
+            Process process) {
+
+        final int exitCode;
+
+        try {
+            exitCode = process.waitFor();
+
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return;
+
+        } catch (Throwable t) {
+            appendLog(
+                    "[app] process monitor error: " + describeThrowable(t));
+            return;
         }
-        setState(State.FAILED, "server did not become ready in time");
-    }
 
-    private void pumpServerOutput() {
-        Process process;
+        appendLog("[app] Ollama process exited with code " + exitCode);
+
         synchronized (this) {
-            process = serveProcess;
+            if (lifecycleGeneration != generation
+                    || serveProcess != process) {
+                return;
+            }
+
+            serveProcess = null;
+
+            if (state != State.STOPPED) {
+                setState(
+                        State.FAILED,
+                        "Ollama process exited with code " + exitCode);
+            }
         }
+    }
+
+    private void awaitReady(long generation, Process process) {
+        final long deadline =
+                System.currentTimeMillis() + STARTUP_TIMEOUT_MS;
+
+        while (System.currentTimeMillis() < deadline) {
+            synchronized (this) {
+                if (lifecycleGeneration != generation
+                        || serveProcess != process) {
+                    return;
+                }
+
+                if (!process.isAlive()) {
+                    return;
+                }
+            }
+
+            if (isServerUp(PORT)) {
+                synchronized (this) {
+                    if (lifecycleGeneration != generation
+                            || serveProcess != process
+                            || !process.isAlive()) {
+                        return;
+                    }
+
+                    setState(
+                            State.RUNNING,
+                            "Ollama is listening on " + address());
+                }
+
+                return;
+            }
+
+            try {
+                Thread.sleep(READY_POLL_MS);
+
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+
+        synchronized (this) {
+            if (lifecycleGeneration != generation
+                    || serveProcess != process
+                    || !process.isAlive()) {
+                return;
+            }
+
+            serveProcess = null;
+
+            setState(
+                    State.FAILED,
+                    "Ollama did not become ready within "
+                            + (STARTUP_TIMEOUT_MS / 1000) + " seconds");
+        }
+
+        appendLog("[app] terminating process after startup timeout");
+        terminateProcess(process);
+    }
+
+    private void terminateProcess(Process process) {
         if (process == null) {
             return;
         }
-        BufferedReader reader = null;
+
         try {
-            reader = new BufferedReader(
-                    new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8));
-            String line;
-            while ((line = reader.readLine()) != null) {
-                appendLog(line);
+            if (process.isAlive()) {
+                process.destroy();
+
+                if (!process.waitFor(3, TimeUnit.SECONDS)) {
+                    appendLog(
+                            "[app] graceful stop timed out; forcing termination");
+
+                    process.destroyForcibly();
+                    process.waitFor(2, TimeUnit.SECONDS);
+                }
             }
-        } catch (IOException ignored) {
-            // Process ended; the state machine reports it.
-        } finally {
-            closeQuietly(reader);
-        }
-        synchronized (this) {
-            if (serveProcess == process) {
-                serveProcess = null;
+
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+
+            try {
+                process.destroyForcibly();
+            } catch (Throwable ignored) {
+                // Process may already have exited.
+            }
+
+        } catch (Throwable t) {
+            appendLog(
+                    "[app] process termination error: "
+                            + describeThrowable(t));
+
+            try {
+                process.destroyForcibly();
+            } catch (Throwable ignored) {
+                // Process may already have exited.
             }
         }
     }
 
-    /** {@code 127.0.0.1:11434}, Ollama's default endpoint. */
+    public void stop() {
+        final Process process;
+        final long stopGeneration;
+
+        synchronized (this) {
+            if (stopInProgress) {
+                return;
+            }
+
+            stopGeneration = ++lifecycleGeneration;
+            startScheduled = false;
+
+            process = serveProcess;
+            serveProcess = null;
+
+            if (process == null) {
+                setState(State.STOPPED, "not running");
+                return;
+            }
+
+            stopInProgress = true;
+            setState(State.STOPPED, "stopping Ollama");
+        }
+
+        Thread shutdown = new Thread(() -> {
+            try {
+                terminateProcess(process);
+
+            } finally {
+                synchronized (OllamaManager.this) {
+                    if (lifecycleGeneration == stopGeneration) {
+                        setState(State.STOPPED, "not running");
+                        stopInProgress = false;
+                    }
+                }
+            }
+        }, "ollama-stop");
+
+        shutdown.setDaemon(true);
+        shutdown.start();
+    }
+
     public static String address() {
         return HOST + ":" + PORT;
     }
 
-    /**
-     * TCP probe. Opening a socket is a network operation, so this must not be
-     * called on the main thread (Android throws NetworkOnMainThreadException).
-     */
     public static boolean isServerUp(int port) {
         Socket socket = new Socket();
+
         try {
-            socket.connect(new InetSocketAddress(HOST, port), 400);
+            socket.connect(
+                    new InetSocketAddress(HOST, port),
+                    400);
             return true;
+
         } catch (IOException e) {
             return false;
+
         } finally {
             closeQuietly(socket);
         }
     }
 
-    // ------------------------------------------------------------------
-    // Commands
-    // ------------------------------------------------------------------
+    // ---------------------------------------------------------------
+    // Command execution
+    // ---------------------------------------------------------------
 
-    /** Runs a shell command line with the Ollama environment. Blocking. */
     public int runShell(String commandLine, OutputSink sink) {
-        return runProcess(new String[]{"/system/bin/sh", "-c", commandLine}, sink);
+        return runProcess(
+                new String[]{
+                        "/system/bin/sh",
+                        "-c",
+                        commandLine
+                },
+                sink);
     }
 
-    /** Runs a command, streaming merged stdout/stderr into {@code sink}. Blocking. */
     public int runProcess(String[] command, OutputSink sink) {
         Process process = null;
+
         try {
             process = newProcess(command);
+
             if (sink != null) {
                 sink.onProcess(process);
             }
+
             pumpInto(process, sink);
+
             return process.waitFor();
+
         } catch (IOException e) {
             if (sink != null) {
                 sink.onLine("error: " + describeThrowable(e));
             }
             return -1;
+
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return -1;
+
         } catch (Throwable t) {
             if (sink != null) {
                 sink.onLine("error: " + describeThrowable(t));
             }
             return -1;
+
         } finally {
             if (process != null) {
                 process.destroy();
@@ -329,97 +552,125 @@ public final class OllamaManager {
     }
 
     private Process newProcess(String[] command) throws IOException {
+        return newProcess(command, null, null);
+    }
+
+    private Process newProcess(
+            String[] command,
+            String extraEnvironmentKey,
+            String extraEnvironmentValue) throws IOException {
+
         ProcessBuilder builder = new ProcessBuilder(command);
+
         File home = NativePayload.homeDir(app);
         NativePayload.mkdirs(home);
+
         builder.directory(home);
         builder.redirectErrorStream(true);
+
         Map<String, String> env = builder.environment();
         env.clear();
         env.putAll(NativePayload.environment(app));
+
+        if (extraEnvironmentKey != null
+                && extraEnvironmentValue != null) {
+            env.put(extraEnvironmentKey, extraEnvironmentValue);
+        }
+
         return builder.start();
     }
 
-    private void pumpInto(Process process, OutputSink sink) throws IOException {
-        BufferedReader reader = null;
-        try {
-            reader = new BufferedReader(
-                    new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8));
+    private void pumpInto(Process process, OutputSink sink)
+            throws IOException {
+
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(
+                        process.getInputStream(),
+                        StandardCharsets.UTF_8))) {
+
             String line;
+
             while ((line = reader.readLine()) != null) {
                 if (sink != null) {
                     sink.onLine(line);
                 }
+
                 if (sink != null && sink.isCancelled()) {
                     process.destroy();
                     return;
                 }
             }
-        } finally {
-            closeQuietly(reader);
         }
     }
 
-    /** Runs the bundled CLI with separate arguments. Blocking. */
     public int runCli(List<String> args, OutputSink sink) {
         List<String> command = new ArrayList<>();
-        command.add(NativePayload.ollamaBinary(app).getAbsolutePath());
+
+        command.add(
+                NativePayload.ollamaBinary(app).getAbsolutePath());
+
         command.addAll(args);
-        return runProcess(command.toArray(new String[0]), sink);
+
+        return runProcess(
+                command.toArray(new String[0]),
+                sink);
     }
 
-    /** Writes a line to a running command's stdin, for interactive prompts. */
     public static boolean writeLine(Process process, String text) {
         if (process == null) {
             return false;
         }
+
         OutputStream out = process.getOutputStream();
+
         if (out == null) {
             return false;
         }
+
         try {
-            out.write((text + "\n").getBytes(StandardCharsets.UTF_8));
+            out.write(
+                    (text + "\n").getBytes(StandardCharsets.UTF_8));
             out.flush();
             return true;
+
         } catch (IOException e) {
             return false;
         }
     }
 
-    // ------------------------------------------------------------------
-    // State and logs
-    // ------------------------------------------------------------------
+    // ---------------------------------------------------------------
+    // State and logging
+    // ---------------------------------------------------------------
 
-    private void setState(final State newState, final String newDetail) {
+    private void setState(State newState, String newDetail) {
         state = newState;
         detail = newDetail;
+
         appendLog("[app] " + newDetail);
-        main.post(new Runnable() {
-            @Override
-            public void run() {
-                for (Listener listener : listeners) {
-                    listener.onStateChanged(newState, newDetail);
-                }
+
+        main.post(() -> {
+            for (Listener listener : listeners) {
+                listener.onStateChanged(newState, newDetail);
             }
         });
     }
 
-    private void appendLog(final String line) {
+    private void appendLog(String line) {
         if (line == null) {
             return;
         }
+
         synchronized (logBuffer) {
             logBuffer.addLast(line);
+
             while (logBuffer.size() > MAX_LOG_LINES) {
                 logBuffer.removeFirst();
             }
         }
-        main.post(new Runnable() {
-            @Override
-            public void run() {
-                for (Listener listener : listeners) {
-                    listener.onLogLine(line);
-                }
+
+        main.post(() -> {
+            for (Listener listener : listeners) {
+                listener.onLogLine(line);
             }
         });
     }
@@ -428,18 +679,22 @@ public final class OllamaManager {
         if (t == null) {
             return "unknown error";
         }
+
         String message = t.getMessage();
-        return t.getClass().getSimpleName() + (message == null ? "" : ": " + message);
+
+        return t.getClass().getSimpleName()
+                + (message == null ? "" : ": " + message);
     }
 
     private static void closeQuietly(Closeable closeable) {
         if (closeable == null) {
             return;
         }
+
         try {
             closeable.close();
         } catch (IOException ignored) {
-            // Ignored.
+            // Nothing useful to do with a failed close.
         }
     }
 }
