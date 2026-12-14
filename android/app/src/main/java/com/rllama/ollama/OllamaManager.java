@@ -23,6 +23,7 @@ import java.util.concurrent.TimeUnit;
 
 public final class OllamaManager {
     public static final String HOST = "127.0.0.1";
+    public static final String BIND_HOST = "0.0.0.0";
     public static final int PORT = 11434;
 
     private static final int MAX_LOG_LINES = 2000;
@@ -242,7 +243,7 @@ public final class OllamaManager {
                             "serve"
                     },
                     "OLLAMA_HOST",
-                    HOST + ":" + PORT);
+                    BIND_HOST + ":" + PORT);
 
         } catch (Throwable t) {
             setStateForGeneration(
