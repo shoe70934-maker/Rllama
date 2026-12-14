@@ -13,7 +13,7 @@ android {
 
     defaultConfig {
         applicationId 'com.rllama.ollama'
-        minSdk 26
+        minSdk 24
         targetSdk 35
         versionCode ollamaVersionCode
         versionName ollamaVersion
@@ -46,5 +46,5 @@ android {
 }
 
 // No AndroidX or Material dependencies: the console uses platform widgets and
-// platform notification APIs (minSdk 26). That keeps startup small and removes
+// platform notification APIs (minSdk 24). That keeps startup small and removes
 // theme/library mismatches as a class of crash.
