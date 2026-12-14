@@ -126,6 +126,8 @@ jobs:
             llama-android-arm64-
 
       - name: Build native payload
+        env:
+          OLLAMA_ANDROID_API_LEVEL: '24'
         run: ./scripts/build_android.sh -a arm64-v8a
 
       - name: Verify payload
