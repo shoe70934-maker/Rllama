@@ -12,7 +12,6 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 
 public final class NativePayload {
     public static final String OLLAMA_LIB_NAME = "libollama.so";
@@ -125,7 +124,7 @@ public final class NativePayload {
 
             process = builder.start();
 
-            return process.waitFor(15, TimeUnit.SECONDS)
+            return ProcessCompat.waitFor(process, 15000)
                     && process.exitValue() == 0;
 
         } catch (Exception e) {
@@ -244,7 +243,7 @@ public final class NativePayload {
                 out.append(new String(buffer, 0, read, "UTF-8"));
             }
 
-            boolean finished = process.waitFor(20, TimeUnit.SECONDS);
+            boolean finished = ProcessCompat.waitFor(process, 20000);
             String output = out.toString().trim();
 
             if (!finished) {

@@ -19,7 +19,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.TimeUnit;
 
 public final class OllamaManager {
     public static final String HOST = "127.0.0.1";
@@ -349,7 +348,7 @@ public final class OllamaManager {
                     return;
                 }
 
-                if (!process.isAlive()) {
+                if (!ProcessCompat.isAlive(process)) {
                     return;
                 }
             }
@@ -358,7 +357,7 @@ public final class OllamaManager {
                 synchronized (this) {
                     if (lifecycleGeneration != generation
                             || serveProcess != process
-                            || !process.isAlive()) {
+                            || !ProcessCompat.isAlive(process)) {
                         return;
                     }
 
@@ -382,7 +381,7 @@ public final class OllamaManager {
         synchronized (this) {
             if (lifecycleGeneration != generation
                     || serveProcess != process
-                    || !process.isAlive()) {
+                    || !ProcessCompat.isAlive(process)) {
                 return;
             }
 
@@ -404,15 +403,12 @@ public final class OllamaManager {
         }
 
         try {
-            if (process.isAlive()) {
+            if (ProcessCompat.isAlive(process)) {
                 process.destroy();
 
-                if (!process.waitFor(3, TimeUnit.SECONDS)) {
+                if (!ProcessCompat.waitFor(process, 3000)) {
                     appendLog(
-                            "[app] graceful stop timed out; forcing termination");
-
-                    process.destroyForcibly();
-                    process.waitFor(2, TimeUnit.SECONDS);
+                            "[app] graceful stop timed out; process may remain alive");
                 }
             }
 
@@ -420,7 +416,7 @@ public final class OllamaManager {
             Thread.currentThread().interrupt();
 
             try {
-                process.destroyForcibly();
+                process.destroy();
             } catch (Throwable ignored) {
                 // Process may already have exited.
             }
@@ -431,7 +427,7 @@ public final class OllamaManager {
                             + describeThrowable(t));
 
             try {
-                process.destroyForcibly();
+                process.destroy();
             } catch (Throwable ignored) {
                 // Process may already have exited.
             }
